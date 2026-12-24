@@ -1,0 +1,136 @@
+name: Build STPRO APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          zipfile="$(ls -1 *.zip 2>/dev/null | head -n 1)"
+          if [ -z "$zipfile" ]; then
+            echo "::error::هیچ فایل zip در ریشهٔ مخزن پیدا نشد"
+            exit 1
+          fi
+          echo "Using: $zipfile"
+          mkdir -p work
+          unzip -q -o "$zipfile" -d work
+          if [ ! -f work/settings.gradle ]; then
+            inner="$(dirname "$(find work -maxdepth 3 -name settings.gradle | head -n 1)")"
+            if [ -z "$inner" ] || [ "$inner" = "." ]; then
+              echo "::error::settings.gradle داخل zip پیدا نشد"
+              exit 1
+            fi
+            cp -a "$inner"/. work/
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: work/vpncore/go.mod
+          cache-dependency-path: work/vpncore/go.sum
+
+      - name: Build VPN core (gomobile)
+        working-directory: work
+        env:
+          GOMOBILE_VERSION: v0.0.0-20260908204917-8b95e45f8d3e
+        run: |
+          ndk="30.0.16248370"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk"
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION" "golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION"
+          mkdir -p app/libs
+          (cd vpncore && gomobile bind -target=android/arm64,android/arm -androidapi 24 -trimpath -ldflags "-s -w" -o ../app/libs/core.aar ./mobile)
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Prepare signing key (automatic)
+        env:
+          LICENSE_PASSPHRASE: ${{ secrets.LICENSE_PASSPHRASE }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "${LICENSE_PASSPHRASE:-}" ]; then
+            echo "::error::Secret با نام LICENSE_PASSPHRASE ساخته نشده است. (Settings > Secrets and variables > Actions > New repository secret)"
+            exit 1
+          fi
+          REMOTE="${STPRO_REMOTE:-https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
+          ksp="$(printf 'STPRO-KS|%s' "$LICENSE_PASSPHRASE" | sha256sum | cut -c1-32)"
+          echo "::add-mask::$ksp"
+          ks="$RUNNER_TEMP/stpro.jks"; enc="$RUNNER_TEMP/stpro.jks.enc"; repo="$RUNNER_TEMP/keysrepo"
+          rm -rf "$repo" "$ks" "$enc"
+          have=0
+          if git ls-remote --exit-code --heads "$REMOTE" stpro-keys >/dev/null 2>&1; then
+            have=1
+            git clone -q --depth=1 --branch stpro-keys "$REMOTE" "$repo"
+            if [ ! -s "$repo/stpro.jks.enc" ]; then
+              echo "::error::شاخهٔ stpro-keys هست ولی فایل کلید در آن پیدا نشد؛ برای جلوگیری از گم‌شدن کلید، بیلد متوقف شد."
+              exit 1
+            fi
+            cp "$repo/stpro.jks.enc" "$enc"
+          fi
+          ok=0
+          if [ "$have" = 1 ]; then
+            if openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in "$enc" -out "$ks" -pass env:LICENSE_PASSPHRASE 2>/dev/null \
+               && keytool -list -keystore "$ks" -storepass "$ksp" -alias stpro >/dev/null 2>&1; then
+              ok=1
+              echo "کلید امضای قبلی بازیابی شد."
+            fi
+          fi
+          if [ "$ok" != 1 ]; then
+            if [ "$have" = 1 ]; then
+              echo "::warning::کلید امضای قبلی با این LICENSE_PASSPHRASE باز نشد (عبارت رمز عوض شده؟). کلید قبلی در یک شاخهٔ پشتیبان نگه داشته شد و کلید تازه ساخته می‌شود؛ نسخهٔ قبلی برنامه را پیش از نصب پاک کنید."
+              git -C "$repo" push -q "$REMOTE" "HEAD:refs/heads/stpro-keys-backup-$(date +%Y%m%d%H%M%S)"
+            else
+              echo "اولین بیلد: کلید امضای تازه ساخته می‌شود."
+            fi
+            rm -f "$ks"
+            keytool -genkeypair -keystore "$ks" -storetype PKCS12 -alias stpro -keyalg RSA -keysize 4096 -validity 36500 \
+              -storepass "$ksp" -keypass "$ksp" -dname "CN=STPRO, O=STPRO, C=IR"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$ks" -out "$enc" -pass env:LICENSE_PASSPHRASE
+            new="$RUNNER_TEMP/keysnew"; rm -rf "$new"; mkdir -p "$new"
+            cp "$enc" "$new/stpro.jks.enc"
+            echo "Encrypted signing key for STPRO. Do not delete this branch." > "$new/README.txt"
+            ( cd "$new" && git init -q && git checkout -q -b stpro-keys && git add -A \
+              && git -c user.name=stpro-bot -c user.email=bot@users.noreply.github.com commit -q -m "stpro signing key" \
+              && git push -q -f "$REMOTE" stpro-keys )
+          fi
+          cert="$(keytool -list -v -keystore "$ks" -storepass "$ksp" -alias stpro 2>/dev/null | grep -m1 'SHA256:' | sed 's/.*SHA256: *//' | tr -d ':' | tr 'A-F' 'a-f')"
+          {
+            echo "KEYSTORE_FILE=$ks"
+            echo "KEYSTORE_PASSWORD=$ksp"
+            echo "KEY_PASSWORD=$ksp"
+            echo "KEY_ALIAS=stpro"
+            echo "SIGNING_CERT_SHA256=$cert"
+          } >> "$GITHUB_ENV"
+          echo "Signing certificate SHA-256: $cert"
+
+      - name: Build APK (release)
+        working-directory: work
+        env:
+          LICENSE_PASSPHRASE: ${{ secrets.LICENSE_PASSPHRASE }}
+        run: gradle assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stpro-apk
+          path: work/app/build/outputs/apk/release/ltvpro.apk
