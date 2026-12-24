@@ -1,0 +1,91 @@
+name: Build STPRO APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip project
+        run: |
+          zipfile="$(ls -1 *.zip 2>/dev/null | head -n 1)"
+          if [ -z "$zipfile" ]; then
+            echo "::error::هیچ فایل zip در ریشهٔ مخزن پیدا نشد"
+            exit 1
+          fi
+          echo "Using: $zipfile"
+          mkdir -p work
+          unzip -q -o "$zipfile" -d work
+          if [ ! -f work/settings.gradle ]; then
+            inner="$(dirname "$(find work -maxdepth 3 -name settings.gradle | head -n 1)")"
+            if [ -z "$inner" ] || [ "$inner" = "." ]; then
+              echo "::error::settings.gradle داخل zip پیدا نشد"
+              exit 1
+            fi
+            cp -a "$inner"/. work/
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: work/vpncore/go.mod
+          cache-dependency-path: work/vpncore/go.sum
+
+      - name: Build VPN core (gomobile)
+        working-directory: work
+        env:
+          GOMOBILE_VERSION: v0.0.0-20260908204917-8b95e45f8d3e
+        run: |
+          ndk="30.0.16248370"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk"
+          export PATH="$PATH:$(go env GOPATH)/bin"
+          go install "golang.org/x/mobile/cmd/gomobile@$GOMOBILE_VERSION" "golang.org/x/mobile/cmd/gobind@$GOMOBILE_VERSION"
+          mkdir -p app/libs
+          (cd vpncore && gomobile bind -target=android/arm64,android/arm -androidapi 24 -trimpath -ldflags "-s -w" -o ../app/libs/core.aar ./mobile)
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/stpro.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/stpro.jks" >> "$GITHUB_ENV"
+            cert="$(keytool -list -v -keystore "$RUNNER_TEMP/stpro.jks" -storepass "$KEYSTORE_PASSWORD" -alias "${KEY_ALIAS:-stpro}" 2>/dev/null | grep -m1 'SHA256:' | sed 's/.*SHA256: *//' | tr -d ':' | tr 'A-F' 'a-f')"
+            echo "SIGNING_CERT_SHA256=$cert" >> "$GITHUB_ENV"
+            echo "Signing certificate SHA-256: $cert"
+          else
+            echo "::warning::KEYSTORE_BASE64 تنظیم نشده؛ APK با کلید آزمایشی امضا می‌شود و بررسی امضای برنامه غیرفعال است."
+          fi
+
+      - name: Build APK (release)
+        working-directory: work
+        env:
+          LICENSE_PASSPHRASE: ${{ secrets.LICENSE_PASSPHRASE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stpro-apk
+          path: work/app/build/outputs/apk/release/ltvpro.apk
